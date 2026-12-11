@@ -396,6 +396,10 @@ type Config struct {
 	// AppHugePages enables support for application huge pages.
 	AppHugePages bool `flag:"app-huge-pages"`
 
+	// MMRetainUnmapped is the per-MemoryManager limit, in MiB, for unmapped
+	// anonymous memory that is retained for reuse. 0 disables retention.
+	MMRetainUnmapped uint `flag:"mm-retain-unmapped"`
+
 	// NVProxy enables support for Nvidia GPUs.
 	NVProxy bool `flag:"nvproxy"`
 

@@ -98,6 +98,7 @@ func (mm *MemoryManager) abortForkLocked(ctx context.Context, droppedIDs []memma
 	for pseg := mm.pmas.FirstSegment(); pseg.Ok(); pseg = pseg.NextSegment() {
 		pseg.ValuePtr().file.DecRef(pseg.fileRange())
 	}
+	mm.forgetKeptLocked()
 	mm.pmas.RemoveAll()
 	// Fork still exclusively owns mm2's VMA and mapping-accounting
 	// state. AddMapping only exposes its activeMu-protected
@@ -334,6 +335,11 @@ func (mm *MemoryManager) Fork(ctx context.Context) (*MemoryManager, error) {
 		mm.mf.IncRef(fr, memCgID)
 		addrRange := srcpseg.Range()
 		mm2.addRSSLocked(addrRange)
+		if pma.kept {
+			// The child shares the kept pages: they count in both
+			// MemoryManagers, since either may be the last to hold them.
+			mm2.keepLocked(uint64(addrRange.Length()))
+		}
 		dstpgap = mm2.pmas.Insert(dstpgap, addrRange, *pma).NextGap()
 	}
 
@@ -412,6 +418,8 @@ func (mm *MemoryManager) forkCopyPMALocked(mm2 *MemoryManager, srcpseg pmaIterat
 	newpma.off = fr.Start
 	newpma.huge = huge
 	newpma.internalMappings = safemem.BlockSeq{}
+	// These pages are new, not kept from a retained mapping.
+	newpma.kept = false
 	mm2.addRSSLocked(copyAR)
 	return mm2.pmas.Insert(dstpgap, copyAR, newpma).NextGap(), nil
 }
@@ -465,11 +473,17 @@ func (mm *MemoryManager) DecUsers(ctx context.Context) {
 
 	var droppedIDs []memmap.MappingIdentity
 	mm.mappingMu.Lock()
+	// mm.as.Release() above removed all AddressSpace mappings, including
+	// those of retained mappings; release their pages.
+	mm.evictAllRetainedLocked()
 	// If mm is being dropped before mm.SetMmapLayout was called,
 	// mm.applicationAddrRange() will be empty.
 	if ar := mm.applicationAddrRange(); ar.Length() != 0 {
 		_, droppedIDs = mm.unmapLocked(ctx, ar, droppedIDs)
 	}
+	mm.activeMu.Lock()
+	mm.forgetKeptLocked()
+	mm.activeMu.Unlock()
 	mm.mappingMu.Unlock()
 
 	for _, id := range droppedIDs {

@@ -29,6 +29,11 @@ import (
 //
 // +checklocksexclude:mm.mappingMu
 func (mm *MemoryManager) InvalidateUnsavable(ctx context.Context) error {
+	// Retained mappings are neither saved nor mapped after restore.
+	mm.mappingMu.Lock()
+	mm.evictAllRetainedLocked()
+	mm.mappingMu.Unlock()
+
 	mm.mappingMu.RLock()
 	defer mm.mappingMu.RUnlock()
 	for vseg := mm.vmas.FirstSegment(); vseg.Ok(); vseg = vseg.NextSegment() {

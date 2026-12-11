@@ -128,6 +128,12 @@ func (mm *MemoryManager) MMap(ctx context.Context, opts memmap.MMapOpts) (hostar
 	if opts.MLockMode < mm.defMLockMode {
 		opts.MLockMode = mm.defMLockMode
 	}
+	if retainLimitBytes != 0 {
+		if addr, ok := mm.mmapRetainedLocked(ctx, &opts); ok {
+			mm.mappingMu.Unlock()
+			return addr, nil
+		}
+	}
 	vseg, ar, droppedIDs, err := mm.createVMALocked(ctx, opts, nil /* droppedIDs */)
 	defer func() {
 		for _, id := range droppedIDs {
@@ -343,6 +349,10 @@ func (mm *MemoryManager) MUnmap(ctx context.Context, addr hostarch.Addr, length 
 	if mm.isSealedLocked(ar) {
 		mm.mappingMu.Unlock()
 		return linuxerr.EPERM
+	}
+	if retainLimitBytes != 0 && mm.retainUnmappedLocked(ctx, ar) {
+		mm.mappingMu.Unlock()
+		return nil
 	}
 	_, droppedIDs := mm.unmapLocked(ctx, ar, nil /* droppedIDs */)
 	mm.mappingMu.Unlock()
@@ -626,6 +636,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 		if vma.id != nil {
 			vma.id.IncRef()
 		}
+		mm.evictRetainedLocked(newAR)
 		vseg := mm.vmas.Insert(mm.vmas.FindGap(newAR.Start), newAR, vma)
 		mm.usageAS += uint64(newAR.Length())
 		if vma.isPrivateDataLocked() {
@@ -655,6 +666,7 @@ func (mm *MemoryManager) MRemap(ctx context.Context, oldAddr hostarch.Addr, oldS
 	vseg = mm.vmas.Isolate(vseg, oldAR)
 	vma := vseg.ValuePtr().copy()
 	mm.vmas.Remove(vseg)
+	mm.evictRetainedLocked(newAR)
 	vseg = mm.vmas.Insert(mm.vmas.FindGap(newAR.Start), newAR, vma)
 	mm.usageAS = mm.usageAS - uint64(oldAR.Length()) + uint64(newAR.Length())
 	if vma.isPrivateDataLocked() {
@@ -1282,6 +1294,7 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 						}
 						pma.file.DecRef(pseg.fileRange())
 						mm.removeRSSLocked(pseg.Range())
+						mm.unkeepPMALocked(pseg)
 						pseg = mm.pmas.Remove(pseg).NextSegment()
 					}
 					if lastWholeHugeEnd != psegAR.End {
@@ -1303,6 +1316,7 @@ func (mm *MemoryManager) Decommit(addr hostarch.Addr, length uint64) error {
 			}
 			pma.file.DecRef(pseg.fileRange())
 			mm.removeRSSLocked(pseg.Range())
+			mm.unkeepPMALocked(pseg)
 			pseg = mm.pmas.Remove(pseg).NextSegment()
 		}
 		if ar.End <= vseg.End() {

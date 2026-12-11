@@ -2127,3 +2127,77 @@ func (evictableRangeSetFunctions) Merge(_ EvictableRange, _ evictableRangeSetVal
 func (evictableRangeSetFunctions) Split(_ EvictableRange, _ evictableRangeSetValue, _ uint64) (evictableRangeSetValue, evictableRangeSetValue) {
 	return evictableRangeSetValue{}, evictableRangeSetValue{}
 }
+
+// zeroCommittedBatchPages is the number of pages ZeroCommitted asks the host
+// about per mincore call.
+const zeroCommittedBatchPages = 1024
+
+// ZeroCommitted makes the pages in fr read as zero without committing any
+// page that is not committed: pages that the host holds are zeroed in place
+// and stay committed, all others are decommitted. This is for a caller that
+// hands fr out again as fresh memory and wants neither to pay for pages that
+// were never touched nor to give up the ones that were.
+//
+// A page that is committed concurrently, after ZeroCommitted has looked at
+// it, is decommitted and so also reads as zero.
+//
+// ZeroCommitted returns true if it found every page of fr committed.
+//
+// Preconditions:
+//   - fr.Start and fr.End must be page-aligned.
+//   - fr.Length() > 0.
+//   - At least one reference must be held on all pages in fr.
+func (f *MemoryFile) ZeroCommitted(fr memmap.FileRange) (bool, error) {
+	if !fr.WellFormed() || fr.Length() == 0 || !hostarch.IsPageAligned(fr.Start) || !hostarch.IsPageAligned(fr.End) {
+		panic(fmt.Sprintf("invalid range: %v", fr))
+	}
+	if f.opts.DiskBackedFile {
+		// mincore reports what is in the page cache, not what the file
+		// holds, so it cannot tell which pages need zeroing.
+		f.Decommit(fr)
+		return false, nil
+	}
+	all := true
+	var buf [zeroCommittedBatchPages]byte
+	chunks := f.chunksLoad()
+	for fr.Length() != 0 {
+		// One batch: within one chunk, at most len(buf) pages.
+		batch := fr
+		if chunkEnd := (fr.Start &^ chunkMask) + chunkSize; batch.End > chunkEnd {
+			batch.End = chunkEnd
+		}
+		// (hostarch.PageSize is not a constant on arm64.)
+		if max := uint64(zeroCommittedBatchPages) * uint64(hostarch.PageSize); batch.Length() > max {
+			batch.End = batch.Start + max
+		}
+		fr.Start = batch.End
+		s := chunks[batch.Start/chunkSize].sliceAt(batch)
+		incore := buf[:len(s)>>hostarch.PageShift]
+		if err := mincore(s, incore); err != nil {
+			return false, err
+		}
+		for i := 0; i < len(incore); {
+			// "The least significant bit of each byte will be set if the
+			// corresponding page is currently resident in memory"
+			// - mincore(2)
+			resident := incore[i]&1 != 0
+			j := i + 1
+			for j < len(incore) && (incore[j]&1 != 0) == resident {
+				j++
+			}
+			if resident {
+				clear(s[i<<hostarch.PageShift : j<<hostarch.PageShift])
+			} else {
+				// Not resident: never touched, or swapped out by the
+				// host. Either way dropping it yields zeroes.
+				all = false
+				f.Decommit(memmap.FileRange{
+					Start: batch.Start + uint64(i)<<hostarch.PageShift,
+					End:   batch.Start + uint64(j)<<hostarch.PageShift,
+				})
+			}
+			i = j
+		}
+	}
+	return all, nil
+}

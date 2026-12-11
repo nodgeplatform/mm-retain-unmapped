@@ -96,6 +96,20 @@ type MemoryManager struct {
 	// +checklocks:mappingMu
 	vmas vmaSet
 
+	// retained holds unmapped anonymous mappings that are kept allocated and
+	// mapped in as for reuse; see retain.go. It is empty unless
+	// retainLimitBytes != 0, and is emptied before a save.
+	//
+	// +checklocks:mappingMu
+	retained retainCache `state:"nosave"`
+
+	// retainKeptBytes is the total length of the pmas with pma.kept set:
+	// memory in live mappings that came out of the retained cache with its
+	// pages still committed. See retain.go.
+	//
+	// +checklocks:activeMu
+	retainKeptBytes uint64 `state:"nosave"`
+
 	// brk is the mm's brk, which is manipulated using the brk(2) system call.
 	// The brk is initially set up by the loader which maps an executable
 	// binary into the mm.
@@ -437,6 +451,18 @@ type pma struct {
 	// If internalMappings is not empty, it is the cached return value of
 	// file.MapInternal for the memmap.FileRange mapped by this pma.
 	internalMappings safemem.BlockSeq `state:"nosave"`
+
+	// allCommitted is true if every page of the pma is known to be
+	// committed in file: it was found so when the pma was last made from a
+	// retained mapping (see retain.go), and nothing decommits pages under a
+	// pma that is not huge. It saves the next reuse of the range the
+	// question to the host.
+	allCommitted bool `state:"nosave"`
+
+	// kept is true if the pma was made from a retained mapping whose
+	// pages were kept, and its length is counted in
+	// MemoryManager.retainKeptBytes.
+	kept bool `state:"nosave"`
 }
 
 type invalidateArgs struct {

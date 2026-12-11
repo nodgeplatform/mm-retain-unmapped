@@ -62,6 +62,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/version"
 	"gvisor.dev/gvisor/pkg/sentry/loader"
+	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	_ "gvisor.dev/gvisor/pkg/sentry/platform/platforms" // register all platforms.
@@ -852,6 +853,17 @@ func New(args Args) (*Loader, error) {
 		NvidiaDriverVersion: args.NvidiaDriverVersion,
 		AllowSUID:           args.Conf.AllowSUID,
 		IOUringEnabled:      args.Conf.IOUring,
+	}
+
+	if args.Conf.MMRetainUnmapped != 0 {
+		// Retained mappings rely on an AddressSpace that keeps a mapping
+		// until it is told to unmap it and that can lose one without harm,
+		// which is known of systrap only.
+		if args.Conf.Platform == "systrap" {
+			mm.SetRetainUnmapped(args.Conf.MMRetainUnmapped)
+		} else {
+			log.Warningf("--mm-retain-unmapped has no effect on platform %q", args.Conf.Platform)
+		}
 	}
 
 	// Create memory file.

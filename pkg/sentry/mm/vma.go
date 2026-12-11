@@ -65,6 +65,10 @@ func (mm *MemoryManager) createVMALocked(ctx context.Context, opts memmap.MMapOp
 	}
 	ar, _ := addr.ToRange(opts.Length)
 
+	// A retained mapping in ar is still mapped in mm.as; it must be gone
+	// before a vma makes ar valid again.
+	mm.evictRetainedLocked(ar)
+
 	// Check against RLIMIT_AS.
 	newUsageAS := mm.usageAS + opts.Length
 	if opts.Unmap {
@@ -251,19 +255,31 @@ func (mm *MemoryManager) applicationAddrRange() hostarch.AddrRange {
 
 // +checklocksread:mm.mappingMu
 func (mm *MemoryManager) findAlignedAvailableLocked(length, alignment uint64, allowedAR hostarch.AddrRange, opts findAvailableOpts) (hostarch.Addr, error) {
-	if opts.Map32Bit {
-		return mm.findLowestAvailableLocked(length, alignment, allowedAR)
+	// Keep clear of retained mappings (see retain.go) as long as there is
+	// room elsewhere. If there is not, search as if they were free; the
+	// caller releases what the result overlaps.
+	addr, err := mm.findAlignedAvailableOnceLocked(length, alignment, allowedAR, opts, &mm.retained)
+	if err != nil && len(mm.retained.byAddr) != 0 {
+		addr, err = mm.findAlignedAvailableOnceLocked(length, alignment, allowedAR, opts, nil)
 	}
-	if mm.layout.DefaultDirection == arch.MmapBottomUp {
-		return mm.findLowestAvailableLocked(length, alignment, hostarch.AddrRange{mm.layout.BottomUpBase, mm.layout.MaxAddr})
-	}
-	return mm.findHighestAvailableLocked(length, alignment, hostarch.AddrRange{mm.layout.MinAddr, mm.layout.TopDownBase})
+	return addr, err
 }
 
 // +checklocksread:mm.mappingMu
-func (mm *MemoryManager) findLowestAvailableLocked(length, alignment uint64, bounds hostarch.AddrRange) (hostarch.Addr, error) {
+func (mm *MemoryManager) findAlignedAvailableOnceLocked(length, alignment uint64, allowedAR hostarch.AddrRange, opts findAvailableOpts, avoid *retainCache) (hostarch.Addr, error) {
+	if opts.Map32Bit {
+		return mm.findLowestAvailableLocked(length, alignment, allowedAR, avoid)
+	}
+	if mm.layout.DefaultDirection == arch.MmapBottomUp {
+		return mm.findLowestAvailableLocked(length, alignment, hostarch.AddrRange{mm.layout.BottomUpBase, mm.layout.MaxAddr}, avoid)
+	}
+	return mm.findHighestAvailableLocked(length, alignment, hostarch.AddrRange{mm.layout.MinAddr, mm.layout.TopDownBase}, avoid)
+}
+
+// +checklocksread:mm.mappingMu
+func (mm *MemoryManager) findLowestAvailableLocked(length, alignment uint64, bounds hostarch.AddrRange, avoid *retainCache) (hostarch.Addr, error) {
 	for gap := mm.vmas.LowerBoundGap(bounds.Start); gap.Ok() && gap.Start() < bounds.End; gap = gap.NextLargeEnoughGap(hostarch.Addr(length)) {
-		if gr := gap.availableRange().Intersect(bounds); uint64(gr.Length()) >= length {
+		if gr, ok := avoid.lowestFree(gap.availableRange().Intersect(bounds), length); ok {
 			// Can we shift up to match the alignment?
 			if offset := uint64(gr.Start) % alignment; offset != 0 {
 				if uint64(gr.Length()) >= length+alignment-offset {
@@ -280,9 +296,9 @@ func (mm *MemoryManager) findLowestAvailableLocked(length, alignment uint64, bou
 }
 
 // +checklocksread:mm.mappingMu
-func (mm *MemoryManager) findHighestAvailableLocked(length, alignment uint64, bounds hostarch.AddrRange) (hostarch.Addr, error) {
+func (mm *MemoryManager) findHighestAvailableLocked(length, alignment uint64, bounds hostarch.AddrRange, avoid *retainCache) (hostarch.Addr, error) {
 	for gap := mm.vmas.UpperBoundGap(bounds.End); gap.Ok() && gap.End() > bounds.Start; gap = gap.PrevLargeEnoughGap(hostarch.Addr(length)) {
-		if gr := gap.availableRange().Intersect(bounds); uint64(gr.Length()) >= length {
+		if gr, ok := avoid.highestFree(gap.availableRange().Intersect(bounds), length); ok {
 			// Can we shift down to match the alignment?
 			start := gr.End - hostarch.Addr(length)
 			if offset := uint64(start) % alignment; offset != 0 {
@@ -427,6 +443,10 @@ func (mm *MemoryManager) unmapLocked(ctx context.Context, ar hostarch.AddrRange,
 			panic(fmt.Sprintf("invalid ar: %v", ar))
 		}
 	}
+
+	// The application asks for ar to be unmapped: do so for retained
+	// mappings in it too.
+	mm.evictRetainedLocked(ar)
 
 	// AddressSpace mappings and pmas must be invalidated before
 	// mm.removeVMAsLocked() => memmap.Mappable.RemoveMapping().

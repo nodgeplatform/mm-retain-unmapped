@@ -144,6 +144,8 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	// Flags that control sandbox runtime behavior: MM related.
 	flagSet.Bool("app-huge-pages", true, "enable use of huge pages for application memory; requires /sys/kernel/mm/transparent_hugepage/shmem_enabled = advise")
 
+	flagSet.Uint("mm-retain-unmapped", 0, "EXPERIMENTAL. Per-process limit, in MiB, for unmapped anonymous memory that stays allocated and mapped so that the next mmap of the same size can reuse it without host page faults; all processes of a sandbox together retain at most 4 times this, and what is not reused within about two seconds is released. The same two limits bound the memory that reused mappings keep committed; beyond them a reused mapping starts empty. Until reused or released, such memory remains accessible to the application after munmap. Only on the systrap platform. 0 disables this.")
+
 	// Flags that control sandbox runtime behavior: FS related.
 	flagSet.Var(fileAccessTypePtr(FileAccessExclusive), "file-access", "specifies which filesystem validation to use for the root mount: exclusive (default), shared.")
 	flagSet.Var(fileAccessTypePtr(FileAccessShared), "file-access-mounts", "specifies which filesystem validation to use for volumes other than the root mount: shared (default), exclusive.")

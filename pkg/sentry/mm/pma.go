@@ -561,6 +561,7 @@ func (mm *MemoryManager) getPMAsInternalLocked(ctx context.Context, vseg vmaIter
 					pseg = mm.pmas.Isolate(pseg, transAR)
 					unmapAR = joinAddrRanges(unmapAR, transAR)
 					pfdrs = appendPendingFileDecRef(pfdrs, pseg.ValuePtr().file, pseg.fileRange())
+					mm.unkeepPMALocked(pseg)
 					pgap = mm.pmas.Remove(pseg)
 					pstart = pmaIterator{} // iterators invalidated
 					for _, t := range ts {
@@ -711,24 +712,31 @@ func (mm *MemoryManager) invalidateLocked(ar hostarch.AddrRange, invalidatePriva
 				// This is done to ensure that lower layers can fully invalidate
 				// intermediate pagetable pages during the unmap.
 				var unmapAR hostarch.AddrRange
-				if prev := pseg.PrevSegment(); prev.Ok() {
-					unmapAR.Start = prev.End()
+				if retainLimitBytes != 0 {
+					// The gaps between pmas may hold retained mappings
+					// (see retain.go), which are worth keeping mapped.
+					unmapAR = ar
 				} else {
-					unmapAR.Start = mm.layout.MinAddr
-				}
-				if last := mm.pmas.LowerBoundSegment(ar.End); last.Ok() {
-					if last.Start() < ar.End {
-						unmapAR.End = ar.End
+					if prev := pseg.PrevSegment(); prev.Ok() {
+						unmapAR.Start = prev.End()
 					} else {
-						unmapAR.End = last.Start()
+						unmapAR.Start = mm.layout.MinAddr
 					}
-				} else {
-					unmapAR.End = mm.layout.MaxAddr
+					if last := mm.pmas.LowerBoundSegment(ar.End); last.Ok() {
+						if last.Start() < ar.End {
+							unmapAR.End = ar.End
+						} else {
+							unmapAR.End = last.Start()
+						}
+					} else {
+						unmapAR.End = mm.layout.MaxAddr
+					}
 				}
 				mm.unmapASLocked(unmapAR)
 				didUnmapAS = true
 			}
 			mm.removeRSSLocked(pseg.Range())
+			mm.unkeepPMALocked(pseg)
 			pma.file.DecRef(pseg.fileRange())
 			pseg = mm.pmas.Remove(pseg).NextSegment()
 		} else {
@@ -1001,7 +1009,8 @@ func (pmaSetFunctions) Merge(ar1 hostarch.AddrRange, pma1 pma, ar2 hostarch.Addr
 		pma1.maxPerms != pma2.maxPerms ||
 		pma1.needCOW != pma2.needCOW ||
 		pma1.private != pma2.private ||
-		pma1.huge != pma2.huge {
+		pma1.huge != pma2.huge ||
+		pma1.kept != pma2.kept {
 		return pma{}, false
 	}
 
@@ -1009,6 +1018,7 @@ func (pmaSetFunctions) Merge(ar1 hostarch.AddrRange, pma1 pma, ar2 hostarch.Addr
 	// them requires an allocation and getting them again from the
 	// memmap.File might not.
 	pma1.internalMappings = safemem.BlockSeq{}
+	pma1.allCommitted = pma1.allCommitted && pma2.allCommitted
 	return pma1, true
 }
 
